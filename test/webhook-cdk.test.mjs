@@ -92,6 +92,7 @@ test('受信Lambdaは Node.js 22、タイムアウト3秒、予約同時実行�
   const [logGroupId] = onlyOne('AWS::Logs::LogGroup');
   assert.equal(fn.Properties.Runtime, 'nodejs22.x');
   assert.equal(fn.Properties.Timeout, 3);
+  assert.equal(fn.Properties.MemorySize, 512);
   assert.equal(fn.Properties.ReservedConcurrentExecutions, 5);
   assert.deepEqual(fn.Properties.LoggingConfig.LogGroup, { Ref: logGroupId });
 });

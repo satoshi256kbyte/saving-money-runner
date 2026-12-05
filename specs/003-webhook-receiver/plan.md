@@ -108,6 +108,7 @@ CDKのL2が `throttle` の指定を持たない場合は、L1の `CfnStage` の 
 | ランタイム | Node.js 22。AWS SDK v3はランタイム同梱のものを使う |
 | バンドル | `NodejsFunction`（esbuild）。devDependenciesへの追加はtasksで行う。Dockerでのバンドルは使わず、AWS認証なしでsynthできること |
 | タイムアウト | 3秒（Q-008）。GitHubの10秒（G2）より短い。実測で不足なら10秒未満の範囲で変更し、理由を記録する |
+| メモリ | 512 MB（Issue #24）。理由は「メモリ設定」を参照。実AWSでの測定は未実施（フェーズ9で実施） |
 | 予約同時実行数 | 設定契約の `reservedConcurrency`（J-2）。アカウントの未予約分から100を引いた値までしか設定できない（P2） |
 | 環境変数 | Secret ARN、テーブル名、キューURL、body上限。いずれも秘密ではない |
 | Secretの読取り | `GetSecretValue` を固定のSecret ARNに対してだけ許可する。`VersionStage` は `AWSCURRENT` と `AWSPENDING` を取得する |
@@ -292,6 +293,47 @@ CDKの `iam.Role` は権限を別リソースの `AWS::IAM::Policy` として出
 採用した方式では、Lambdaロールは自動で追加されるため、この記述は不要になり、誤解を招く。
 文書の修正はtasksに載せる（未整合2と同じ文書）。`additionalReaderRoleArns` は、人間の運用ロールを追加する用途に限る。
 
+## メモリ設定（Issue #24）
+
+メモリは512 MBにする。Lambdaの既定は128 MBである。実AWSでの測定は未実施で、フェーズ9で実施する。
+ここで決めた値は、ローカルで確かめられる根拠による見積りである。
+
+### 見積り（6 MBのbody）
+
+| 項目 | 見積り | 根拠 |
+| --- | --- | --- |
+| Node.js 22と読込み済みのコードの基準 | 約40〜60 MB | ローカルのNode.jsで、何も読まない状態のRSSが約42 MB。AWS SDKの読込みは別に加わる |
+| Lambdaが受け取るイベント（本文の文字列） | 6 MB（ASCIIの場合）。非ASCIIを含むと最大で2倍 | JSONの文字列。`isBase64Encoded` が真なら約8 MB |
+| 復元後のバッファ（`Buffer.from`） | 6 MB | `body.ts` |
+| HMACの作業領域、本文のダイジェスト | 数MB以下 | ローカルで6 MBに対し、HMAC 2回とSHA-256 1回を合わせても、RSSの増加は約12 MB |
+| 合計の見込み | 基準に約20〜40 MBを足した値 | 128 MBに収まる可能性はあるが、SDKの読込みと非ASCIIの本文が重なると余裕が小さい |
+
+128 MBでは、メモリ不足の失敗が出ても、コードだけでは原因を切り分けられない。
+そのため、余裕を取れる512 MBにする。料金はメモリと実行時間の積で決まる。
+この処理は短時間で、予約同時実行数の上限が費用の上限を決める（コスト概算の節）。512 MBでの増額は小さい。
+
+### 3秒に収まるかの見立て
+
+- ローカルのCPUで、6 MBのHMAC 2回とSHA-256 1回は合わせて約20ミリ秒だった。
+- LambdaのCPUはメモリに比例し、1,769 MBで1 vCPUである。512 MBは約0.29 vCPUで、同じ計算は約70ミリ秒の見込み。
+- 3秒の大半は、コールドスタート（SDKの読込み）と、Secret取得、DynamoDB、SQSの呼び出しに使う。
+
+### 実AWSでの測定（フェーズ9）
+
+6 MBのbodyで、処理時間（コールドスタートを含む）と、ログの `Max Memory Used` を測る。
+
+### 3秒に収まらない場合の方針
+
+次の順に対応する。いずれも値の変更と理由の記録で足りる。
+
+1. 処理時間の大半が、CPU（HMAC、バッファ処理）の場合は、メモリを増やす（例: 1,024 MB）。CPUも増える。
+2. 処理時間の大半が、コールドスタートや外部呼び出しの場合は、タイムアウトを延ばす。上限は、GitHubの10秒（G2）未満とする。
+   タイムアウトを変えるときは、`LAMBDA_TIMEOUT_SECONDS`（`src/webhook/handler.ts`）も同じ値にする。
+   2つの一致は `test/webhook-receiver-wiring.test.mjs` が検査する。
+3. 6 MBのbodyだけが収まらない場合は、`maxBodyBytes`（J-3）を下げる。GitHubのWebhook本文の上限は25 MBだが、
+   本システムが受け取る `workflow_job` の本文は小さい。下げる前に、実際の本文の大きさを確認する。
+4. メモリ不足（`Max Memory Used` がメモリ設定に近い）の場合は、メモリを増やす。
+
 ## 設定契約の拡張（J-2、J-3）
 
 `config/github-app.example.json` に、`webhookReceiver` オブジェクトを追加する。
@@ -373,6 +415,7 @@ Ministackの対応状況は未確認のため、使えない項目は実AWSの�
 | Secretのキャッシュ反映と、ローテーション中の `AWSPENDING` の受理 | 実際のSecrets Manager |
 | CloudTrailへの `GetSecretValue` の記録 | 実AWS |
 | コールドスタートを含む3秒のタイムアウトの妥当性 | 実測 |
+| 6 MBのbodyでの処理時間とメモリ使用量（`memorySize` の512 MBの妥当性） | 実測。Issue #24。測定後に「メモリ設定」の方針に従って調整する |
 
 実AWSでの検証は、本Specの実装範囲の外とする（`spec.md` の対象外）。導入時の確認事項として `docs/05` に記載する。
 

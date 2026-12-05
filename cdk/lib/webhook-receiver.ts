@@ -93,6 +93,10 @@ export class WebhookReceiver extends Construct {
       runtime: lambda.Runtime.NODEJS_22_X,
       // GitHubの応答期限は10秒。3秒はLambdaの既定値で、Secret取得を含めて収まる想定（clarify.md Q-008）。
       timeout: cdk.Duration.seconds(3),
+      // メモリは512MB。6MBのbodyでも、受信バッファ、文字列、復元後のバッファ、HMACの作業領域が数十MBに収まり、
+      // 128MBの既定ではSDKの読込みと合わせて余裕が小さい。CPUはメモリに比例するため、3秒の余裕も増える。
+      // 実AWSでの測定は未実施（フェーズ9）。根拠は specs/003-webhook-receiver/plan.md の「メモリ設定」。
+      memorySize: 512,
       reservedConcurrentExecutions: props.reservedConcurrency,
       role: props.executionRole,
       logGroup,
